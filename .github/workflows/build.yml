@@ -1,0 +1,84 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/uz/timer30
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'uz.timer30'
+            compileSdk 34
+            defaultConfig { applicationId 'uz.timer30'; minSdk 27; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="30 минут" android:icon="@android:drawable/ic_lock_idle_alarm"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".Alarm" android:exported="false">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/uz/timer30/Alarm.java <<'EOF'
+          package uz.timer30;
+          import android.app.*;
+          import android.content.*;
+          import android.media.*;
+
+          public class Alarm extends BroadcastReceiver {
+            static final long STEP = 30 * 60 * 1000L;
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("data", 0); }
+            static PendingIntent fire(Context c) {
+              return PendingIntent.getBroadcast(c, 1, new Intent(c, Alarm.class),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static PendingIntent open(Context c) {
+              return PendingIntent.getActivity(c, 2, new Intent(c, MainActivity.class),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static void schedule(Context c, long at) {
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              am.setAlarmClock(new AlarmManager.AlarmClockInfo(at, open(c)), fire(c));
+              prefs(c).edit().putBoolean("on", true).putLong("next", at).apply();
+            }
+            static void silence(Context c) { c.getSystemService(NotificationManager.class).cancel(1); }
+            static void stop(Context c) {
+              c.getSystemService(AlarmManager.class).cancel(fire(c));
+              prefs(c).edit().putBoolean("on", false).putLong("pending", 0).apply();
+              silence(c);
+            }
+            static void ring(Context c) {
+              NotificationManager nm =
