@@ -1,0 +1,223 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/uz/timer30
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'uz.timer30'
+            compileSdk 34
+            defaultConfig { applicationId 'uz.timer30'; minSdk 27; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="30 минут" android:icon="@android:drawable/ic_lock_idle_alarm"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".Alarm" android:exported="false">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/uz/timer30/Alarm.java <<'EOF'
+          package uz.timer30;
+          import android.app.*;
+          import android.content.*;
+          import android.media.*;
+
+          public class Alarm extends BroadcastReceiver {
+            static final long STEP = 30 * 60 * 1000L;
+            static SharedPreferences prefs(Context c) { return c.getSharedPreferences("data", 0); }
+            static PendingIntent fire(Context c) {
+              return PendingIntent.getBroadcast(c, 1, new Intent(c, Alarm.class),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static PendingIntent open(Context c) {
+              return PendingIntent.getActivity(c, 2, new Intent(c, MainActivity.class),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            }
+            static void schedule(Context c, long at) {
+              AlarmManager am = c.getSystemService(AlarmManager.class);
+              am.setAlarmClock(new AlarmManager.AlarmClockInfo(at, open(c)), fire(c));
+              prefs(c).edit().putBoolean("on", true).putLong("next", at).apply();
+            }
+            static void silence(Context c) { c.getSystemService(NotificationManager.class).cancel(1); }
+            static void stop(Context c) {
+              c.getSystemService(AlarmManager.class).cancel(fire(c));
+              prefs(c).edit().putBoolean("on", false).putLong("pending", 0).apply();
+              silence(c);
+            }
+            static void ring(Context c) {
+              NotificationManager nm = c.getSystemService(NotificationManager.class);
+              NotificationChannel ch = new NotificationChannel("alarm", "Сигнал", NotificationManager.IMPORTANCE_HIGH);
+              ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                  new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
+              ch.enableVibration(true);
+              ch.setVibrationPattern(new long[] {0, 600, 300, 600});
+              nm.createNotificationChannel(ch);
+              Notification n = new Notification.Builder(c, "alarm")
+                  .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                  .setContentTitle("30 минут прошло")
+                  .setContentText("Запишите, что вы делали")
+                  .setCategory(Notification.CATEGORY_ALARM)
+                  .setVisibility(Notification.VISIBILITY_PUBLIC)
+                  .setContentIntent(open(c))
+                  .setFullScreenIntent(open(c), true)
+                  .setAutoCancel(true)
+                  .setTimeoutAfter(5 * 60 * 1000L)
+                  .build();
+              n.flags |= Notification.FLAG_INSISTENT;
+              nm.notify(1, n);
+            }
+            @Override public void onReceive(Context c, Intent i) {
+              if (!prefs(c).getBoolean("on", false)) return;
+              long now = System.currentTimeMillis();
+              if (i.getAction() != null) { schedule(c, now + STEP); return; }
+              long end = prefs(c).getLong("next", now);
+              long next = end + STEP > now ? end + STEP : now + STEP;
+              prefs(c).edit().putLong("pending", end).apply();
+              schedule(c, next);
+              ring(c);
+            }
+          }
+          EOF
+          cat > app/src/main/java/uz/timer30/MainActivity.java <<'EOF'
+          package uz.timer30;
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            private TextView clock, question, journal;
+            private EditText note;
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private final Runnable tick = new Runnable() {
+              public void run() { refresh(); handler.postDelayed(this, 1000); }
+            };
+            private String format(String pattern, long t) {
+              return new SimpleDateFormat(pattern, Locale.getDefault()).format(new Date(t));
+            }
+            private void button(LinearLayout box, String text, Runnable action) {
+              Button b = new Button(this);
+              b.setText(text);
+              b.setOnClickListener(v -> { action.run(); refresh(); });
+              box.addView(b);
+            }
+            private TextView text(LinearLayout box, int size) {
+              TextView t = new TextView(this);
+              t.setTextSize(size);
+              t.setPadding(0, 16, 0, 16);
+              box.addView(t);
+              return t;
+            }
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              setShowWhenLocked(true);
+              setTurnScreenOn(true);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 48, 48, 48);
+              clock = text(box, 48);
+              button(box, "Начать", () -> Alarm.schedule(this, System.currentTimeMillis() + Alarm.STEP));
+              button(box, "Стоп", () -> Alarm.stop(this));
+              question = text(box, 18);
+              note = new EditText(this);
+              note.setHint("Что вы делали?");
+              box.addView(note);
+              button(box, "Сохранить", this::save);
+              button(box, "Выключить звук", () -> Alarm.silence(this));
+              button(box, "Проверить сигнал", () -> Alarm.ring(this));
+              button(box, "Отправить журнал", this::share);
+              journal = text(box, 16);
+              ScrollView scroll = new ScrollView(this);
+              scroll.setFitsSystemWindows(true);
+              scroll.addView(box);
+              setContentView(scroll);
+              if (Build.VERSION.SDK_INT >= 33)
+                requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+            private void save() {
+              String s = note.getText().toString().trim();
+              if (s.isEmpty()) return;
+              SharedPreferences p = Alarm.prefs(this);
+              long end = p.getLong("pending", 0);
+              String when = end > 0
+                  ? format("dd.MM HH:mm", end - Alarm.STEP) + " – " + format("HH:mm", end)
+                  : format("dd.MM HH:mm", System.currentTimeMillis());
+              p.edit().putString("journal", when + "\n" + s + "\n\n" + p.getString("journal", ""))
+                  .putLong("pending", 0).putString("draft", "").apply();
+              note.setText("");
+              Alarm.silence(this);
+              Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
+            }
+            private void share() {
+              Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                  .putExtra(Intent.EXTRA_TEXT, Alarm.prefs(this).getString("journal", ""));
+              startActivity(Intent.createChooser(i, "Журнал"));
+            }
+            private void refresh() {
+              SharedPreferences p = Alarm.prefs(this);
+              long left = Math.max(0, p.getLong("next", 0) - System.currentTimeMillis()) / 1000;
+              clock.setText(p.getBoolean("on", false)
+                  ? String.format(Locale.US, "%02d:%02d", left / 60, left % 60) : "30:00");
+              long end = p.getLong("pending", 0);
+              question.setText(end > 0
+                  ? "Что вы делали с " + format("HH:mm", end - Alarm.STEP) + " до " + format("HH:mm", end) + "?"
+                  : "Отчёт");
+              journal.setText(p.getString("journal", ""));
+            }
+            @Override protected void onResume() {
+              super.onResume();
+              note.setText(Alarm.prefs(this).getString("draft", ""));
+              handler.post(tick);
+            }
+            @Override protected void onPause() {
+              super.onPause();
+              handler.removeCallbacks(tick);
+              Alarm.prefs(this).edit().putString("draft", note.getText().toString()).apply();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timer30-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
